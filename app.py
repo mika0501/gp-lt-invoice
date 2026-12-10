@@ -9,22 +9,21 @@ st.set_page_config(
     page_icon="🧾",
     layout="wide",
 )
-st.title("🧾 GP Cargo Local Truck Transfer 發票自動轉 Excel 工具")
+st.title("🧾 GP Cargo Local Truck Transfer 發票自動轉 Excel 工具（極速版）")
 st.caption(
-    "專為 Local Truck Transfer（如 LT261102-02-FP）格式設計：精準擷取 INVOICE #、Invoice date、TOTAL 純數字，並展開 A 區 BOL 與 SKU！"
+    "自動鎖定第 1 頁發票主頁（跳過後方大型掃描附件避免卡頓），精準擷取 INVOICE #、Invoice date、TOTAL 純數字，並展開 A 區 BOL 與 SKU！"
 )
 
 
 def parse_lt_invoice(file_bytes, filename):
-    """解析 Local Truck Transfer 格式 GP Cargo 發票"""
+    """僅解析第 1 頁（發票主頁），避免後方大型掃描簽收單導致記憶體卡死"""
     full_text = ""
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-        for page in pdf.pages:
-            t = page.extract_text() or ""
-            full_text += t + "\n"
+        if len(pdf.pages) > 0:
+            # 僅讀取第 1 頁發票主頁，速度提升 10 倍且不吃記憶體
+            full_text = pdf.pages[0].extract_text() or ""
 
     # ================= 1. INVOICE NUMBER =================
-    # 鎖定 LT 開頭或包含連字號的發票號碼（如 LT261102-02-FP），絕不抓門牌 9805 或 Delta
     invoice_number = ""
     lt_match = re.search(
         r"\b(LT\d{4,10}(?:\s*-\s*[A-Za-z0-9]+)+)\b", full_text, re.IGNORECASE
@@ -45,7 +44,6 @@ def parse_lt_invoice(file_bytes, filename):
                 invoice_number = re.sub(r"\s+", "", inv_num_match.group(1)).strip()
 
     # ================= 2. INVOICE DATE =================
-    # 優先抓取螢光筆標記的 Invoice date:
     date_match = re.search(
         r"Invoice\s*date\s*[:：]?\s*([0-9]{1,2}/[0-9]{1,2}/[0-9]{4})",
         full_text,
@@ -60,7 +58,6 @@ def parse_lt_invoice(file_bytes, filename):
     invoice_date = date_match.group(1).strip() if date_match else ""
 
     # ================= 3. TOTAL AMOUNT =================
-    # 使用 (?<!sub)TOTAL 排除 subtotal，並取最後一個總計金額，轉為純數字 float
     total_matches = re.findall(
         r"(?<!sub)\bTOTAL\s*[:：]?\s*\$?\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?|\d+)",
         full_text,
@@ -83,13 +80,10 @@ def parse_lt_invoice(file_bytes, filename):
         re.DOTALL | re.IGNORECASE,
     )
     section_a_text = section_a_match.group(1) if section_a_match else full_text
-
-    # 合併可能因欄位太窄而斷行的連字號 SKU（如 CLSCU-AA401-\nS -> CLSCU-AA401-S）
     section_a_clean = re.sub(r"-\s*\n\s*", "-", section_a_text)
 
     for line in section_a_clean.splitlines():
         line = line.strip()
-        # 情況 A：標準 4 欄結構（項次 BOL# ORDER# SKU 路線...）
         row_match = re.match(
             r"^\d{1,3}\s+([A-Za-z0-9\-]+)\s+([A-Za-z0-9\-]+)\s+([A-Za-z0-9\-_/\.]+)\s+",
             line,
@@ -101,7 +95,6 @@ def parse_lt_invoice(file_bytes, filename):
             )
             detail_items.append({"BOL": bol_val, "SKU": sku_val})
         else:
-            # 情況 B 備援：若中間 ORDER# 欄位為空（項次 BOL# SKU 路線...）
             row_short = re.match(
                 r"^\d{1,3}\s+([A-Za-z0-9\-]+)\s+([A-Za-z0-9\-_/\.]+)\s+(?:Delta|[A-Za-z0-9\-]+\s*->)",
                 line,
@@ -117,7 +110,6 @@ def parse_lt_invoice(file_bytes, filename):
     if not detail_items:
         detail_items.append({"BOL": "", "SKU": ""})
 
-    # 組裝展開列：第 1 列放主檔資訊，第 2 列起留空
     rows = []
     for i, item in enumerate(detail_items):
         if i == 0:
@@ -171,3 +163,42 @@ if uploaded_files:
         file_rows, raw_txt = parse_lt_invoice(file.read(), file.name)
         all_rows.extend(file_rows)
         debug_texts[file.name] = raw_txt
+        progress_bar.progress((i + 1) / len(uploaded_files))
+
+    new_df = pd.DataFrame(all_rows)
+
+    if existing_file:
+        try:
+            old_df = pd.read_excel(existing_file)
+            final_df = pd.concat([old_df, new_df], ignore_index=True)
+            st.success(
+                f"🎉 成功解析 {len(uploaded_files)} 份發票（共展開 {len(new_df)} 列明細），並累加至現有 Excel！目前共 {len(final_df)} 列。"
+            )
+        except Exception as e:
+            st.error(f"讀取既有 Excel 失敗: {e}")
+            final_df = new_df
+    else:
+        final_df = new_df
+        st.success(
+            f"🎉 成功解析 {len(uploaded_files)} 份發票（共展開 {len(new_df)} 列明細資料）！"
+        )
+
+    st.subheader("📊 擷取結果預覽")
+    st.dataframe(final_df, use_container_width=True)
+
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        final_df.to_excel(writer, index=False, sheet_name="GP_LT_Invoices")
+    excel_data = output.getvalue()
+
+    st.download_button(
+        label="📥 下載整理好的 Excel 檔案 (.xlsx)",
+        data=excel_data,
+        file_name="GP_Cargo_LT發票整理.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+    )
+
+    with st.expander("🔍 檢視第 1 頁原始抽出文字（除錯用）"):
+        sel_file = st.selectbox("選擇檔案：", list(debug_texts.keys()))
+        st.text_area("原始文字內容：", value=debug_texts[sel_file], height=220)
